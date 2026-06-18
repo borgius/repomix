@@ -19,11 +19,11 @@
     "repomix": "file:../.."
   },
   "devDependencies": {
-    "@types/node": "^24.12.2",
-    "typescript": "^5.9.3"
+    "@types/node": "^24.13.1",
+    "typescript": "^6.0.3"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=22.0.0"
   },
   "keywords": [
     "benchmark",

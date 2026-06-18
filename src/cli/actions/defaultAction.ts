@@ -1,4 +1,5 @@
 import path from 'node:path';
+import * as v from 'valibot';
 import { loadFileConfig, mergeConfigs } from '../../config/configLoad.js';
 import {
   type RepomixConfigCli,
@@ -10,12 +11,13 @@ import {
 import { readFilePathsFromStdin } from '../../core/file/fileStdin.js';
 import { type PackResult, pack } from '../../core/packager.js';
 import { generateDefaultSkillName } from '../../core/skill/skillUtils.js';
-import { RepomixError, rethrowValidationErrorIfZodError } from '../../shared/errorHandle.js';
+import { RepomixError, rethrowValidationErrorIfSchemaError } from '../../shared/errorHandle.js';
 import { logger } from '../../shared/logger.js';
 import { splitPatterns } from '../../shared/patternUtils.js';
 import type { RepomixProgressCallback } from '../../shared/types.js';
 import { reportResults } from '../cliReport.js';
 import { Spinner } from '../cliSpinner.js';
+import { validateTokenBudget } from '../cliTokenBudget.js';
 import { promptSkillLocation, resolveAndPrepareSkillDir } from '../prompts/skillPrompts.js';
 import type { CliOptions } from '../types.js';
 import { runMigrationAction } from './migrationAction.js';
@@ -25,14 +27,12 @@ export interface DefaultActionRunnerResult {
   config: RepomixConfigMerged;
 }
 
-export const runDefaultAction = async (
-  directories: string[],
-  cwd: string,
-  cliOptions: CliOptions,
-  progressCallback?: RepomixProgressCallback,
-): Promise<DefaultActionRunnerResult> => {
-  logger.trace('Loaded CLI options:', cliOptions);
-
+/**
+ * Builds the merged Repomix config from CLI options: runs pending migrations,
+ * loads the file config, parses the CLI options, and merges them. Shared by the
+ * default and watch actions so the config pipeline lives in one place.
+ */
+export const buildMergedConfig = async (cwd: string, cliOptions: CliOptions): Promise<RepomixConfigMerged> => {
   // Run migration before loading config
   await runMigrationAction(cwd);
 
@@ -49,6 +49,20 @@ export const runDefaultAction = async (
   // Merge default, file, and CLI configs
   const config: RepomixConfigMerged = mergeConfigs(cwd, fileConfig, cliConfig);
   logger.trace('Merged config:', config);
+
+  return config;
+};
+
+export const runDefaultAction = async (
+  directories: string[],
+  cwd: string,
+  cliOptions: CliOptions,
+  progressCallback?: RepomixProgressCallback,
+): Promise<DefaultActionRunnerResult> => {
+  logger.trace('Loaded CLI options:', cliOptions);
+
+  // Build the merged config (migration + file config + CLI options)
+  const config = await buildMergedConfig(cwd, cliOptions);
 
   // Validate conflicting options
   validateConflictingOptions(config);
@@ -138,6 +152,15 @@ export const runDefaultAction = async (
 
   // Report results
   reportResults(cwd, packResult, config, cliOptions);
+
+  // Enforce the token budget as the last step. The output has already been
+  // produced (and written) by this point, so this is a guard that fails the
+  // run with a non-zero exit code, not an in-pack fail-fast. Remote runs defer
+  // this check (see deferTokenBudgetCheck) so they can copy the output out of
+  // the temp dir before the guard throws.
+  if (!cliOptions.deferTokenBudgetCheck) {
+    validateTokenBudget(packResult.totalTokens, config.output.tokenBudget);
+  }
 
   return {
     packResult,
@@ -337,15 +360,22 @@ export const buildCliConfig = (options: CliOptions): RepomixConfigCli => {
     };
   }
 
+  if (options.tokenBudget !== undefined) {
+    cliConfig.output = {
+      ...cliConfig.output,
+      tokenBudget: options.tokenBudget,
+    };
+  }
+
   // Skill generation
   if (options.skillGenerate !== undefined) {
     cliConfig.skillGenerate = options.skillGenerate;
   }
 
   try {
-    return repomixConfigCliSchema.parse(cliConfig);
+    return v.parse(repomixConfigCliSchema, cliConfig);
   } catch (error) {
-    rethrowValidationErrorIfZodError(error, 'Invalid cli arguments');
+    rethrowValidationErrorIfSchemaError(error, 'Invalid cli arguments');
     throw error;
   }
 };

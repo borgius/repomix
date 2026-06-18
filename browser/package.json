@@ -10,13 +10,13 @@
     "build:chrome": "wxt build -b chrome",
     "build:firefox": "wxt build -b firefox",
     "build:edge": "wxt build -b edge",
-    "build-all": "npm run build:chrome && npm run build:firefox && npm run build:edge",
+    "build-all": "node --run build:chrome && node --run build:firefox && node --run build:edge",
     "zip": "wxt zip",
     "zip:chrome": "wxt zip -b chrome",
     "zip:firefox": "wxt zip -b firefox",
     "zip:edge": "wxt zip -b edge",
     "generate-icons": "tsx scripts/generate-icons.ts",
-    "lint": "npm run lint-tsc",
+    "lint": "node --run lint-tsc",
     "lint-tsc": "tsgo --noEmit",
     "test": "vitest",
     "archive": "git archive HEAD -o ./storage/source.zip"
@@ -33,15 +33,15 @@
   "author": "yamadashy",
   "license": "MIT",
   "devDependencies": {
-    "@types/chrome": "^0.1.39",
-    "@types/node": "^24.12.2",
-    "@typescript/native-preview": "^7.0.0-dev.20260403.1",
-    "jsdom": "^29.0.1",
+    "@types/chrome": "^0.1.43",
+    "@types/node": "^24.13.1",
+    "@typescript/native-preview": "^7.0.0-dev.20260606.1",
+    "jsdom": "^29.1.1",
     "sharp": "^0.34.5",
-    "tsx": "^4.21.0",
-    "typescript": "^5.9.3",
-    "vitest": "^4.1.2",
-    "wxt": "^0.20.20"
+    "tsx": "^4.22.4",
+    "typescript": "^6.0.3",
+    "vitest": "^4.1.8",
+    "wxt": "^0.20.26"
   },
   "engines": {
     "node": ">=24.0.1"

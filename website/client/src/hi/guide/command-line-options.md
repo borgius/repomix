@@ -1,3 +1,8 @@
+---
+title: कमांड लाइन विकल्प
+description: Input, output, file selection, remote repositories, configuration, security, token counting, MCP और agent skills के लिए सभी Repomix CLI options देखें।
+---
+
 # कमांड लाइन विकल्प
 
 ## बुनियादी विकल्प
@@ -71,6 +76,7 @@
 
 ## टोकन गिनती विकल्प
 - `--token-count-encoding <encoding>`: गिनती के लिए टोकनाइज़र मॉडल: o200k_base (GPT-4o), cl100k_base (GPT-3.5/4), आदि (डिफ़ॉल्ट: o200k_base)
+- `--token-budget <number>`: जब पैक किया गया आउटपुट N टोकन से अधिक हो जाए तो गैर-शून्य एग्जिट कोड के साथ विफल करें। CI पाइपलाइनों और एजेंट वर्कफ़्लो में आउटपुट को लक्षित मॉडल की कॉन्टेक्स्ट विंडो के भीतर रखने के लिए गार्ड के रूप में उपयोगी। आउटपुट फिर भी जनरेट होता है; केवल एग्जिट कोड ओवरफ़्लो का संकेत देता है
 
 ## MCP विकल्प
 - `--mcp`: AI टूल एकीकरण के लिए Model Context Protocol सर्वर के रूप में चलाएं
@@ -135,4 +141,3 @@ repomix --include-diffs --include-logs  # diffs और logs दोनों श�
 repomix --token-count-tree
 repomix --token-count-tree 1000  # केवल 1000+ टोकन वाली फ़ाइलें/डायरेक्टरियां दिखाएं
 ```
-

@@ -1,5 +1,6 @@
 import path from 'node:path';
 import type { RepomixConfigMerged } from '../config/configSchema.js';
+import { logger } from '../shared/logger.js';
 import { logMemoryUsage, withMemoryLogging } from '../shared/memoryUtils.js';
 import type { RepomixProgressCallback } from '../shared/types.js';
 import { collectFiles, type SkippedFileInfo } from './file/fileCollect.js';
@@ -11,8 +12,10 @@ import type { ProcessedFile } from './file/fileTypes.js';
 import { getGitDiffs } from './git/gitDiffHandle.js';
 import { getGitLogs } from './git/gitLogHandle.js';
 import { calculateMetrics, createMetricsTaskRunner } from './metrics/calculateMetrics.js';
-import { sortOutputFiles } from './output/outputSort.js';
+import { loadTokenCountCache, saveTokenCountCache } from './metrics/tokenCountCache.js';
+import { prefetchSortData, sortOutputFiles } from './output/outputSort.js';
 import { produceOutput } from './packager/produceOutput.js';
+import { buildRootLabels, joinDisplayPath } from './packager/rootDisplayPath.js';
 import type { SuspiciousFileResult } from './security/securityCheck.js';
 import { validateFileSafety } from './security/validateFileSafety.js';
 import type { PackSkillParams } from './skill/packSkill.js';
@@ -44,6 +47,7 @@ const defaultDeps = {
   createMetricsTaskRunner,
   sortPaths,
   sortOutputFiles,
+  prefetchSortData,
   getGitDiffs,
   getGitLogs,
   // Lazy-load packSkill to defer importing the skill module chain
@@ -77,6 +81,18 @@ export const pack = async (
 
   logMemoryUsage('Pack - Start');
 
+  // Kick off the token-count cache load in the background so it is ready by
+  // the time `calculateFileMetrics` reads it. The load itself is small (a few
+  // hundred KB of JSON at most), but starting it here lets it overlap with
+  // file search and collection rather than blocking the metrics phase.
+  const tokenCacheLoadPromise = loadTokenCountCache();
+
+  // Pre-fetch git file-change counts for sortOutputFiles while search and
+  // collection are in flight, so the later sortOutputFiles call is a cache hit.
+  const sortDataPromise = deps.prefetchSortData(config).catch((error) => {
+    logger.trace('Failed to prefetch sort data:', error);
+  });
+
   progressCallback('Searching for files...');
   const searchResultsByDir = await withMemoryLogging('Search Files', async () =>
     Promise.all(
@@ -95,19 +111,25 @@ export const pack = async (
 
   // Sort file paths
   progressCallback('Sorting files...');
-  const allFilePaths = searchResultsByDir.flatMap(({ filePaths }) => filePaths);
-  const sortedFilePaths = deps.sortPaths(allFilePaths);
-
-  // Regroup sorted file paths by rootDir using Set for O(1) membership checks
-  const filePathSetByDir = new Map(searchResultsByDir.map(({ rootDir, filePaths }) => [rootDir, new Set(filePaths)]));
-  const sortedFilePathsByDir = rootDirs.map((rootDir) => ({
+  const sortedFilePathsByDir = searchResultsByDir.map(({ rootDir, filePaths }) => ({
     rootDir,
-    filePaths: sortedFilePaths.filter((filePath) => filePathSetByDir.get(rootDir)?.has(filePath) ?? false),
+    filePaths: deps.sortPaths([...new Set(filePaths)]),
   }));
+  const rootLabels = rootDirs.length > 1 ? buildRootLabels(rootDirs, config.cwd) : undefined;
+  const displayFilePathsByDir = sortedFilePathsByDir.map(({ rootDir, filePaths }, index) => {
+    const rootLabel = rootLabels?.[index];
+    return {
+      rootDir,
+      filePaths: rootLabel ? filePaths.map((filePath) => joinDisplayPath(rootLabel, filePath)) : filePaths,
+    };
+  });
+  const allFilePaths = displayFilePathsByDir.flatMap(({ filePaths }) => filePaths);
 
   // Pre-initialize metrics worker pool to overlap gpt-tokenizer loading with subsequent pipeline stages
-  // (security check, file processing, output generation).
+  // (security check, file processing, output generation). `rootDirs` flows into the warm-up sizing so
+  // a per-repo "seen" marker can switch between cold (full warm-up) and warm-likely (single worker).
   const { taskRunner: metricsTaskRunner, warmupPromise: metricsWarmupPromise } = deps.createMetricsTaskRunner(
+    rootDirs,
     allFilePaths.length,
     config.tokenCount.encoding,
   );
@@ -132,8 +154,20 @@ export const pack = async (
       deps.getGitLogs(rootDirs, config),
     ]);
 
-    const rawFiles = collectResults.flatMap((curr) => curr.rawFiles);
-    const allSkippedFiles = collectResults.flatMap((curr) => curr.skippedFiles);
+    const rawFiles = collectResults.flatMap((curr, index) => {
+      const rootLabel = rootLabels?.[index];
+      return curr.rawFiles.map((file) => ({
+        ...file,
+        path: rootLabel ? joinDisplayPath(rootLabel, file.path) : file.path,
+      }));
+    });
+    const allSkippedFiles = collectResults.flatMap((curr, index) => {
+      const rootLabel = rootLabels?.[index];
+      return curr.skippedFiles.map((file) => ({
+        ...file,
+        path: rootLabel ? joinDisplayPath(rootLabel, file.path) : file.path,
+      }));
+    });
 
     // Run security check and file processing concurrently.
     // Security check uses worker threads while file processing runs on the main thread
@@ -163,6 +197,7 @@ export const pack = async (
     // runs twice but is negligible (~1ms for 1000 files). This ordering is required by the
     // fast-path in `calculateMetrics`, which walks file contents through the output string
     // in order via `extractOutputWrapper`.
+    await sortDataPromise;
     const processedFiles = await deps.sortOutputFiles(filteredProcessedFiles, config);
 
     progressCallback('Generating output...');
@@ -190,15 +225,17 @@ export const pack = async (
     }
 
     // Build filePathsByRoot for multi-root tree generation
-    // Use directory basename as the label for each root
-    // Fallback to rootDir if basename is empty (e.g., filesystem root "/")
-    const filePathsByRoot: FilesByRoot[] = sortedFilePathsByDir.map(({ rootDir, filePaths }) => ({
-      rootLabel: path.basename(rootDir) || rootDir,
+    const filePathsByRoot: FilesByRoot[] = sortedFilePathsByDir.map(({ rootDir, filePaths }, index) => ({
+      rootLabel: rootLabels?.[index] ?? (path.basename(rootDir) || rootDir),
       files: filePaths,
     }));
 
     // Ensure warm-up task completes before metrics calculation
     await metricsWarmupPromise;
+    // Ensure the token-count cache is loaded before calculateFileMetrics reads
+    // from it. The load was started at the very beginning of pack() and is
+    // typically already resolved; this await is a safety net for fast machines.
+    await tokenCacheLoadPromise;
 
     // Generate and write output, overlapping with metrics calculation.
     // File and git metrics don't depend on the output, so they start immediately
@@ -245,6 +282,11 @@ export const pack = async (
       safeFilePaths,
       skippedFiles: allSkippedFiles,
     };
+
+    // Persist the token-count cache for future runs. Awaited so newly produced
+    // entries are not lost if the CLI exits immediately after pack(). The save
+    // is atomic (writeFile-to-tmp + rename) and silently swallows errors.
+    await saveTokenCountCache(rootDirs);
 
     logMemoryUsage('Pack - End');
 
